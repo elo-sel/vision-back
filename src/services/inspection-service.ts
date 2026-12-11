@@ -4,6 +4,16 @@ import { ProjectService } from './project-service';
 
 const VALID_INSPECTION_STATUSES: Inspection['status'][] = ['Aguardando Upload', 'Em Processamento', 'Concluída'];
 
+// O operador `in` do Firestore aceita poucos valores por consulta (10 nas
+// versões mais restritivas): consultamos em lotes desse tamanho.
+const FIRESTORE_IN_LIMIT = 10;
+
+/** Recorte do usuário autenticado (`req.user`) que importa para listar inspeções. */
+export interface InspectionListUser {
+  role?: string;
+  plantAccess?: string[];
+}
+
 export class InspectionService {
   private projectService: ProjectService;
 
@@ -11,14 +21,40 @@ export class InspectionService {
     this.projectService = new ProjectService();
   }
 
-  async listInspections(user: any): Promise<Inspection[]> {
-    const repo = getInspectionRepository();
-    // Simplified RBAC for now: admins see all, clients would need filter
-    if (user.role === 'ADMIN' || user.role === 'OPERATOR') {
-      return repo.find();
+  /**
+   * Equipe operacional (ADMIN/OPERATOR) vê tudo; CLIENT vê só as inspeções das
+   * usinas em `plantAccess` (Regra 3 — isolamento Operador vs. Cliente).
+   * Qualquer outro caso (sem usuário, papel desconhecido, CLIENT sem usinas)
+   * nega por padrão e devolve lista vazia.
+   */
+  async listInspections(user: InspectionListUser | undefined): Promise<Inspection[]> {
+    if (user?.role === 'ADMIN' || user?.role === 'OPERATOR') {
+      return getInspectionRepository().find();
     }
-    // Future: filter by project access
+
+    if (user?.role === 'CLIENT' && Array.isArray(user.plantAccess) && user.plantAccess.length > 0) {
+      return this.listByPlants(user.plantAccess);
+    }
+
     return [];
+  }
+
+  private async listByPlants(plantIds: string[]): Promise<Inspection[]> {
+    const repo = getInspectionRepository();
+    const uniquePlantIds = Array.from(new Set(plantIds));
+
+    const queries: Promise<Inspection[]>[] = [];
+    for (let start = 0; start < uniquePlantIds.length; start += FIRESTORE_IN_LIMIT) {
+      const batch = uniquePlantIds.slice(start, start + FIRESTORE_IN_LIMIT);
+      // `projectId` é o campo correto; `unitId` é a referência legada à usina
+      // (mesma convenção do AnomalyService.listByProject).
+      queries.push(repo.whereIn('projectId', batch).find());
+      queries.push(repo.whereIn('unitId', batch).find());
+    }
+
+    const inspections = (await Promise.all(queries)).flat();
+    // Uma inspeção pode casar nas duas consultas: deduplica por id
+    return Array.from(new Map(inspections.map(inspection => [inspection.id, inspection])).values());
   }
 
   async getById(id: string, user: any): Promise<Inspection> {
