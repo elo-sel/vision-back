@@ -1,16 +1,18 @@
 import { jest, describe, it, expect, beforeEach } from '@jest/globals';
 import { ReportDataService } from '../report-data-service';
-import { getProjectRepository, getInspectionRepository, getAnomalyRepository } from '../../repositories';
 
 // Mock dos repositórios
-const mockProjectRepo = { findById: jest.fn() };
-const mockInspectionRepo = { findById: jest.fn() };
-const mockAnomalyRepo = { find: jest.fn() };
+const mockProjectRepo = { findById: jest.fn(), update: jest.fn() };
 
 jest.mock('../../repositories', () => ({
   getProjectRepository: () => mockProjectRepo,
-  getInspectionRepository: () => mockInspectionRepo,
-  getAnomalyRepository: () => mockAnomalyRepo,
+}));
+
+const listByProjectMock = jest.fn() as any;
+jest.mock('../anomaly-service', () => ({
+  AnomalyService: jest.fn().mockImplementation(() => ({
+    listByProject: listByProjectMock,
+  })),
 }));
 
 describe('ReportDataService', () => {
@@ -25,8 +27,7 @@ describe('ReportDataService', () => {
     it('deve consolidar dados do projeto, inspeção e anomalias filtradas', async () => {
       // 1. Setup de dados mockados
       const mockProject = { id: 'proj-123', name: 'Usina Solar X', assetType: 'UFV' };
-      const mockInspection = { id: 'insp-456', inspector: 'João Silva', status: 'Concluída' };
-      
+
       const mockAnomalies = [
         { id: 'anom-1', projectId: 'proj-123', type: 'Ponto Quente', status: 'Em Análise', severity: 'Crítico' },
         { id: 'anom-2', projectId: 'proj-123', type: 'Sujeira', status: 'Resolvido', severity: 'Baixo' },
@@ -35,14 +36,14 @@ describe('ReportDataService', () => {
       ];
 
       (mockProjectRepo.findById as jest.Mock<any>).mockResolvedValue(mockProject);
-      (mockAnomalyRepo.find as jest.Mock<any>).mockResolvedValue(mockAnomalies);
+      listByProjectMock.mockResolvedValue(mockAnomalies);
 
       // 2. Execução
       const result = await reportDataService.getReportPackage('proj-123');
 
       // 3. Verificações
       expect(result.project.name).toBe('Usina Solar X');
-      
+
       // Validação da Regra 10: Apenas anomalias analisadas e não falso-positivos
       expect(result.anomalies).toHaveLength(2);
       expect(result.anomalies.map((a: any) => a.id)).toContain('anom-1');
@@ -60,7 +61,7 @@ describe('ReportDataService', () => {
       ];
 
       (mockProjectRepo.findById as jest.Mock<any>).mockResolvedValue({ id: 'p1' });
-      (mockAnomalyRepo.find as jest.Mock<any>).mockResolvedValue(mockAnomalies);
+      listByProjectMock.mockResolvedValue(mockAnomalies);
 
       const result = await reportDataService.getReportPackage('p1');
 
@@ -74,6 +75,26 @@ describe('ReportDataService', () => {
       (mockProjectRepo.findById as jest.Mock<any>).mockResolvedValue(null);
 
       await expect(reportDataService.getReportPackage('invalid-id'))
+        .rejects.toThrow('Projeto não encontrado');
+    });
+  });
+
+  describe('markReportGenerated', () => {
+    it('deve avançar o lifecycle do projeto até a etapa 8 (Entrega Final)', async () => {
+      const mockProject = { id: 'proj-123', currentStep: 6, timestamps: {} };
+      (mockProjectRepo.findById as jest.Mock<any>).mockResolvedValue(mockProject);
+      (mockProjectRepo.update as jest.Mock<any>).mockImplementation((p: any) => Promise.resolve(p));
+
+      const result = await reportDataService.markReportGenerated('proj-123');
+
+      expect(result.currentStep).toBe(8);
+      expect(mockProjectRepo.update).toHaveBeenCalled();
+    });
+
+    it('deve lançar erro se o projeto não for encontrado', async () => {
+      (mockProjectRepo.findById as jest.Mock<any>).mockResolvedValue(null);
+
+      await expect(reportDataService.markReportGenerated('invalid-id'))
         .rejects.toThrow('Projeto não encontrado');
     });
   });

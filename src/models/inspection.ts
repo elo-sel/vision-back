@@ -1,4 +1,5 @@
-import { Collection } from 'fireorm';
+import { Collection, SubCollection, ISubCollection } from 'fireorm';
+import { Anomaly } from './anomaly';
 
 export class TechnicalData {
   envTemp: string;
@@ -31,4 +32,7 @@ export class Inspection {
   healthScore?: number;
   technicalData: TechnicalData;
   timestamps: InspectionTimestamps;
+
+  @SubCollection(Anomaly, 'anomalies')
+  anomalies: ISubCollection<Anomaly>;
 }

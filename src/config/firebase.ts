@@ -13,7 +13,7 @@ export const initializeFirebase = () => {
   if (process.env.FIREBASE_SERVICE_ACCOUNT) {
     try {
       serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-    } catch (e) {
+    } catch (_e) {
       console.warn('⚠️ FIREBASE_SERVICE_ACCOUNT no .env não é um JSON válido.');
     }
   }
@@ -26,7 +26,7 @@ export const initializeFirebase = () => {
         serviceAccount = JSON.parse(fs.readFileSync(filePath, 'utf8'));
         console.log('📂 Service Account carregada do arquivo local.');
       }
-    } catch (e) {
+    } catch (_e) {
       console.error('❌ Erro ao ler serviceAccountKey.json local.');
     }
   }
@@ -49,6 +49,7 @@ export const initializeFirebase = () => {
 
   // 4. Configuração do FireORM
   const firestore = getFirestore();
+  firestore.settings({ ignoreUndefinedProperties: true });
   fireorm.initialize(firestore);
 
   console.log('🔥 Firebase & FireORM: Conexão estabelecida com sucesso.');

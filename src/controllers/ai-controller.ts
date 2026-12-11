@@ -1,36 +1,54 @@
 import { Request, Response } from 'express';
 import { AIService } from '../services/ai-service';
 
-const aiService = new AIService();
-
 export class AIController {
+  private aiService: AIService;
+
+  constructor() {
+    this.aiService = new AIService();
+  }
+
   /**
-   * Dispara a inferência de IA para uma imagem enviada
+   * Processa o par de imagens (IR + RGB) para detecção de anomalias e persiste os resultados.
+   * As anomalias são criadas como subcoleção da inspeção.
+   * Rota: POST /api/ai/invoke/:inspectionId
    */
   async invoke(req: Request, res: Response) {
     try {
-      const { projectId } = req.params;
-      const { unitId } = req.body;
-      const file = req.file;
+      const { inspectionId } = req.params as Record<string, string>;
+      const files = req.files as { [fieldname: string]: Express.Multer.File[] } | undefined;
+      const irFile = files?.irImage?.[0];
+      const rgbFile = files?.rgbImage?.[0];
 
-      if (!file) {
-        return res.status(400).json({ error: 'Nenhuma imagem enviada' });
+      if (!inspectionId) {
+        return res.status(400).json({ error: 'O ID da inspeção é obrigatório.' });
       }
 
-      if (!unitId) {
-        return res.status(400).json({ error: 'O ID da sub-usina (unitId) é obrigatório' });
+      if (!irFile) {
+        return res.status(400).json({ error: 'A imagem termográfica (IR) é obrigatória.' });
       }
 
-      const anomalies = await aiService.invokeInference(projectId, unitId, file.buffer);
-      
-      res.status(200).json({
-        message: 'Inferência concluída com sucesso',
-        anomaliesCount: anomalies.length,
-        anomalies
+      if (!rgbFile) {
+        return res.status(400).json({ error: 'A imagem visual (RGB) é obrigatória (Regra 6 — armazenada mesmo não sendo mais exibida na tela de análise).' });
+      }
+
+      // Executa o pipeline de IA (análise roda sobre o canal térmico)
+      const results = await this.aiService.analyzeImage(inspectionId, irFile.buffer, rgbFile.buffer);
+
+      return res.status(200).json({
+        message: 'Análise concluída com sucesso.',
+        count: results.length,
+        anomalies: results
       });
     } catch (error: any) {
+      if (error.message === 'Inspeção não encontrada') {
+        return res.status(404).json({ error: error.message });
+      }
       console.error('❌ Erro no AIController:', error);
-      res.status(500).json({ error: error.message });
+      return res.status(500).json({
+        error: 'Falha ao processar imagem.',
+        details: error.message
+      });
     }
   }
 }
