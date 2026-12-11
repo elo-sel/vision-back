@@ -1,99 +1,127 @@
-import axios from 'axios';
-import { createCanvas, loadImage } from 'canvas';
 import { Anomaly } from '../models/anomaly';
-import { getAnomalyRepository } from '../repositories';
+import { getInspectionRepository } from '../repositories';
+import { determineSeverity } from '../utils/severity';
+import { extractGpsCoordinates } from '../utils/exif';
 import { StorageService } from './storage-service';
-
-const storageService = new StorageService();
+import { AIOrchestrator } from './ai-orchestrator';
+import { ProjectService } from './project-service';
+import { AnomalyService } from './anomaly-service';
 
 export class AIService {
-  private HF_API_URL = 'https://api-inference.huggingface.co/models/facebook/detr-resnet-50'; // Exemplo de modelo gratuito
-  private HF_TOKEN = process.env.HUGGINGFACE_TOKEN;
+  private storageService: StorageService;
+  private aiOrchestrator: AIOrchestrator;
+  private projectService: ProjectService;
+  private anomalyService: AnomalyService;
+
+  constructor() {
+    this.storageService = new StorageService();
+    this.aiOrchestrator = new AIOrchestrator();
+    this.projectService = new ProjectService();
+    this.anomalyService = new AnomalyService();
+  }
 
   /**
-   * Orquestra a detecção de anomalias
+   * Executa o pipeline completo: Upload (IR + RGB) -> Análise -> Persistência.
+   *
+   * As imagens são salvas no Storage ANTES de acionar a IA: se o provedor
+   * de IA falhar (rede, rate limit, modelo indisponível), as imagens não se
+   * perdem — ficam disponíveis para uma nova tentativa de análise depois.
+   *
+   * A análise em si roda pelo AIOrchestrator (ver ai-orchestrator.ts): o
+   * Roboflow (Fase 0) sempre roda; se o modelo próprio (Fase 2) estiver
+   * configurado, roda também e os resultados são reconciliados.
+   *
+   * Regra 5 (AGENTS.md): a marcação da bounding box NÃO é desenhada aqui —
+   * as coordenadas ficam normalizadas (0 a 1) e o front-end (AnomalyVisualizer)
+   * desenha a mesma marcação sobre as duas imagens dinamicamente via CSS,
+   * já que IR e RGB são capturadas com o mesmo enquadramento.
+   *
+   * @param inspectionId ID da inspeção vinculada — as anomalias são criadas
+   *   como subcoleção dela (`inspections/{inspectionId}/anomalies`)
+   * @param irBuffer Buffer da imagem termográfica (canal usado pela IA)
+   * @param rgbBuffer Buffer da imagem visual sincronizada
    */
-  async invokeInference(projectId: string, unitId: string, imageBuffer: Buffer): Promise<Anomaly[]> {
-    console.log(`🤖 Iniciando inferência para o projeto: ${projectId}`);
+  async analyzeImage(inspectionId: string, irBuffer: Buffer, rgbBuffer: Buffer): Promise<Anomaly[]> {
+    const inspectionRepo = getInspectionRepository();
+    const inspection = await inspectionRepo.findById(inspectionId);
+    if (!inspection) {
+      throw new Error('Inspeção não encontrada');
+    }
 
-    // 1. Chamar API de Visão Computacional (Hugging Face)
-    const detections = await this.callAIModel(imageBuffer);
+    const projectId = inspection.projectId || inspection.unitId;
 
-    // 2. Processar Imagem com Canvas (Desenhar Bounding Boxes)
-    const processedImageBuffer = await this.drawBoundingBoxes(imageBuffer, detections);
+    // 1. Upload das duas imagens originais (sem marcação) para o Cloudinary — feito
+    // antes de acionar a IA, para não perder as imagens se a análise falhar.
+    const [irUpload, rgbUpload] = await Promise.all([
+      this.storageService.uploadImage(irBuffer, `inspections/${inspectionId}/ir_${Date.now()}.jpg`),
+      this.storageService.uploadImage(rgbBuffer, `inspections/${inspectionId}/rgb_${Date.now()}.jpg`),
+    ]);
 
-    // 3. Salvar Imagens (Fallback)
-    const storagePaths = {
-      original: `projects/${projectId}/units/${unitId}/original_${Date.now()}.jpg`,
-      processed: `projects/${projectId}/units/${unitId}/detected_${Date.now()}.jpg`
-    };
+    // 2. Chamada ao(s) provedor(es) de IA (docs/ai_model_strategy.md) e extração
+    // de GPS do EXIF da imagem IR (utils/exif.ts) — em paralelo, independentes.
+    // Nenhum fallback silencioso na IA: se o provedor falhar, o erro sobe para
+    // o controller (o técnico não pode validar uma anomalia que a IA nunca
+    // analisou de verdade). O GPS, ao contrário, é best-effort: nem toda
+    // captura tem esse dado, e a ausência dele não pode derrubar a análise —
+    // ver "Visão Geral da Usina" (mosaico) no front, que já lida com isso.
+    const [detections, gpsCoordinates] = await Promise.all([
+      this.aiOrchestrator.detect(irBuffer),
+      extractGpsCoordinates(irBuffer),
+    ]);
 
-    const originalUrls = await storageService.uploadImage(imageBuffer, storagePaths.original);
-    const processedUrls = await storageService.uploadImage(processedImageBuffer, storagePaths.processed);
+    // 3. Código sequencial curto (ex: PT-01) por projeto — só para exibição.
+    // Continua a contagem a partir das anomalias já existentes no projeto.
+    const existingCount = projectId ? (await this.anomalyService.listByProject(projectId)).length : 0;
 
-    // 4. Persistir Anomalias no Firestore
-    const imageMeta = await loadImage(imageBuffer);
-    const { width: imgW, height: imgH } = imageMeta;
+    const results: Anomaly[] = [];
 
-    const anomalies: Anomaly[] = [];
-    for (const det of detections) {
+    for (const [index, detection] of detections.entries()) {
+      const { type, boundingBox, deltaT, affectedArea, source, confidence } = detection;
+
+      // Regra 4 (ΔT/estrutural) + Regra 8 (Sombreamento por área) — utils/severity.ts
+      const severity = determineSeverity({ type, deltaT, affectedArea });
+
+      // 4. Persistência no Firestore, como subcoleção da inspeção
       const anomaly = new Anomaly();
+      anomaly.code = `PT-${String(existingCount + index + 1).padStart(2, '0')}`;
       anomaly.projectId = projectId;
-      anomaly.unitId = unitId;
-      anomaly.type = det.label;
-      anomaly.severity = 'Médio'; 
+      anomaly.inspectionId = inspectionId;
+      anomaly.type = type;
+      anomaly.confidence = confidence;
+      anomaly.severity = severity;
+      anomaly.deltaT = deltaT ?? 0;
+      anomaly.affectedArea = affectedArea;
       anomaly.status = 'Pendente';
-      anomaly.irUrl = originalUrls.firebaseUrl;
-      anomaly.irCloudinaryUrl = originalUrls.cloudinaryUrl;
-      anomaly.rgbUrl = processedUrls.firebaseUrl;
-      anomaly.rgbCloudinaryUrl = processedUrls.cloudinaryUrl;
-      
-      // Normalização (0 a 1) para o Digital Twin
+      anomaly.detectionSource = source;
+      if (gpsCoordinates) {
+        anomaly.coordinates = gpsCoordinates;
+      }
+
+      // Já normalizado pelo provedor (Regra 6) — reaproveitado como está para as duas imagens
       anomaly.boundingBox = {
-        x: det.box.xmin / imgW,
-        y: det.box.ymin / imgH,
-        width: (det.box.xmax - det.box.xmin) / imgW,
-        height: (det.box.ymax - det.box.ymin) / imgH
+        x: boundingBox.xMin,
+        y: boundingBox.yMin,
+        width: boundingBox.xMax - boundingBox.xMin,
+        height: boundingBox.yMax - boundingBox.yMin,
       };
 
-      anomaly.timestamps = { createdAt: new Date(), updatedAt: new Date() };
-      
-      const saved = await getAnomalyRepository().create(anomaly);
-      anomalies.push(saved);
+      anomaly.irUrl = irUpload.cloudinaryUrl;
+      anomaly.rgbUrl = rgbUpload.cloudinaryUrl;
+
+      const savedAnomaly = await inspection.anomalies.create(anomaly);
+      results.push(savedAnomaly);
     }
 
-    return anomalies;
-  }
-
-  private async callAIModel(imageBuffer: Buffer) {
-    if (!this.HF_TOKEN) throw new Error('HUGGINGFACE_TOKEN não configurado');
-
-    const response = await axios.post(this.HF_API_URL, imageBuffer, {
-      headers: { Authorization: `Bearer ${this.HF_TOKEN}` }
-    });
-
-    return response.data; // Formato padrão: [{ label, score, box: { xmin, ymin, xmax, ymax } }]
-  }
-
-  private async drawBoundingBoxes(buffer: Buffer, detections: any[]): Promise<Buffer> {
-    const image = await loadImage(buffer);
-    const canvas = createCanvas(image.width, image.height);
-    const ctx = canvas.getContext('2d');
-
-    ctx.drawImage(image, 0, 0);
-    ctx.strokeStyle = '#FF0000';
-    ctx.lineWidth = 5;
-    ctx.font = '20px Arial';
-    ctx.fillStyle = '#FF0000';
-
-    for (const det of detections) {
-      const { xmin, ymin, xmax, ymax } = det.box;
-      // Desenhar Retângulo
-      ctx.strokeRect(xmin, ymin, xmax - xmin, ymax - ymin);
-      // Desenhar Label
-      ctx.fillText(`${det.label} (${(det.score * 100).toFixed(1)}%)`, xmin, ymin > 20 ? ymin - 10 : ymin + 20);
+    // 5. Próximo passo: a análise concluída inicia "Análise das Imagens" (etapa 6)
+    // no lifecycle do projeto. Falha aqui não deve derrubar a análise já concluída.
+    if (projectId) {
+      try {
+        await this.projectService.advanceStepIfBelow(projectId, 6);
+      } catch (error) {
+        console.error('⚠️ Falha ao avançar o lifecycle do projeto após análise de IA:', error);
+      }
     }
 
-    return canvas.toBuffer('image/jpeg');
+    return results;
   }
 }
