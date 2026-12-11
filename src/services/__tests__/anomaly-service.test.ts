@@ -92,13 +92,15 @@ describe('AnomalyService - getById', () => {
     jest.clearAllMocks();
   });
 
+  const admin = { role: 'ADMIN' };
+
   it('deve retornar a anomalia quando inspeção e anomalia existem', async () => {
     const inspection = makeInspection();
     const mockAnomaly = { id: 'a1', projectId: 'proj-1', type: 'Ponto Quente' } as any;
     (mockInspectionRepo.findById as jest.Mock<any>).mockResolvedValue(inspection);
     (inspection.anomalies.findById as jest.Mock<any>).mockResolvedValue(mockAnomaly);
 
-    const result = await anomalyService.getById('insp-1', 'a1');
+    const result = await anomalyService.getById('insp-1', 'a1', admin);
 
     expect(result).toBe(mockAnomaly);
   });
@@ -106,7 +108,7 @@ describe('AnomalyService - getById', () => {
   it('deve lançar erro se a inspeção não existir', async () => {
     (mockInspectionRepo.findById as jest.Mock<any>).mockResolvedValue(null);
 
-    await expect(anomalyService.getById('inexistente', 'a1'))
+    await expect(anomalyService.getById('inexistente', 'a1', admin))
       .rejects.toThrow('Inspeção não encontrada');
   });
 
@@ -115,8 +117,90 @@ describe('AnomalyService - getById', () => {
     (mockInspectionRepo.findById as jest.Mock<any>).mockResolvedValue(inspection);
     (inspection.anomalies.findById as jest.Mock<any>).mockResolvedValue(null);
 
-    await expect(anomalyService.getById('insp-1', 'inexistente'))
+    await expect(anomalyService.getById('insp-1', 'inexistente', admin))
       .rejects.toThrow('Anomalia não encontrada');
+  });
+
+  describe('autorização por usina (Regra 3 — isolamento Operador vs. Cliente)', () => {
+    const mockAnomaly = { id: 'a1', projectId: 'proj-1', type: 'Ponto Quente' } as any;
+
+    // Prepara o repositório com uma inspeção da usina `proj-1`
+    const arrange = (inspectionOverrides: Record<string, unknown> = {}) => {
+      const inspection = makeInspection(inspectionOverrides);
+      (mockInspectionRepo.findById as jest.Mock<any>).mockResolvedValue(inspection);
+      (inspection.anomalies.findById as jest.Mock<any>).mockResolvedValue(mockAnomaly);
+      return inspection;
+    };
+
+    it.each([
+      ['ADMIN', { role: 'ADMIN' }],
+      ['OPERATOR', { role: 'OPERATOR' }],
+      ['bypass de desenvolvedor', { role: 'ADMIN', isDev: true }],
+    ])('deve liberar para %s mesmo sem plantAccess', async (_nome, user) => {
+      arrange();
+
+      await expect(anomalyService.getById('insp-1', 'a1', user)).resolves.toBe(mockAnomaly);
+    });
+
+    it('deve liberar CLIENT quando a usina da inspeção está em plantAccess', async () => {
+      arrange();
+
+      const result = await anomalyService.getById('insp-1', 'a1', { role: 'CLIENT', plantAccess: ['proj-1'] });
+
+      expect(result).toBe(mockAnomaly);
+    });
+
+    it('deve liberar CLIENT em inspeção legada que referencia a usina só por unitId', async () => {
+      arrange({ projectId: undefined, unitId: 'proj-1' });
+
+      const result = await anomalyService.getById('insp-1', 'a1', { role: 'CLIENT', plantAccess: ['proj-1'] });
+
+      expect(result).toBe(mockAnomaly);
+    });
+
+    it('deve negar CLIENT quando a usina da inspeção NÃO está em plantAccess', async () => {
+      const inspection = arrange();
+
+      await expect(
+        anomalyService.getById('insp-1', 'a1', { role: 'CLIENT', plantAccess: ['outra-usina'] })
+      ).rejects.toThrow('permissão');
+
+      // Não pode nem consultar a anomalia antes de autorizar
+      expect(inspection.anomalies.findById).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['plantAccess vazio', { role: 'CLIENT', plantAccess: [] }],
+      ['plantAccess ausente', { role: 'CLIENT' }],
+      ['papel desconhecido', { role: 'GUEST', plantAccess: ['proj-1'] }],
+      ['papel ausente', { plantAccess: ['proj-1'] }],
+    ])('deve negar por padrão com %s', async (_nome, user) => {
+      arrange();
+
+      await expect(anomalyService.getById('insp-1', 'a1', user)).rejects.toThrow('permissão');
+    });
+
+    it('deve negar quando não há usuário na requisição', async () => {
+      arrange();
+
+      await expect(anomalyService.getById('insp-1', 'a1', undefined)).rejects.toThrow('permissão');
+    });
+
+    it('não deve liberar CLIENT quando a inspeção não tem usina nenhuma', async () => {
+      arrange({ projectId: undefined, unitId: undefined });
+
+      await expect(
+        anomalyService.getById('insp-1', 'a1', { role: 'CLIENT', plantAccess: [''] })
+      ).rejects.toThrow('permissão');
+    });
+
+    it('deve manter "Inspeção não encontrada" para CLIENT quando a inspeção não existe', async () => {
+      (mockInspectionRepo.findById as jest.Mock<any>).mockResolvedValue(null);
+
+      await expect(
+        anomalyService.getById('inexistente', 'a1', { role: 'CLIENT', plantAccess: ['proj-1'] })
+      ).rejects.toThrow('Inspeção não encontrada');
+    });
   });
 });
 

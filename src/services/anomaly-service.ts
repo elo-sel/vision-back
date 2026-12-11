@@ -4,11 +4,41 @@ import { ProjectService } from './project-service';
 
 const VALID_STATUSES: Anomaly['status'][] = ['Pendente', 'Em Análise', 'Falso Positivo', 'Resolvido'];
 
+// Papéis da equipe operacional: enxergam qualquer usina.
+const STAFF_ROLES = ['ADMIN', 'OPERATOR'];
+
+/** Recorte do usuário autenticado (`req.user`) que importa para o acesso por usina. */
+export interface AnomalyAccessUser {
+  role?: string;
+  plantAccess?: string[];
+}
+
 export class AnomalyService {
   private projectService: ProjectService;
 
   constructor() {
     this.projectService = new ProjectService();
+  }
+
+  /**
+   * Nega por padrão: só passa quem é da equipe operacional ou é CLIENT com a
+   * usina da inspeção em `plantAccess`. O bypass de desenvolvedor entra como
+   * ADMIN (ver middleware/auth), então não depende de nenhuma flag própria.
+   */
+  private assertCanAccess(
+    inspection: { projectId?: string; unitId?: string },
+    user: AnomalyAccessUser | undefined
+  ): void {
+    if (user?.role && STAFF_ROLES.includes(user.role)) return;
+
+    if (user?.role === 'CLIENT' && Array.isArray(user.plantAccess)) {
+      const allowedPlants = user.plantAccess;
+      // `unitId` é a referência legada à usina (mesma convenção do listByProject)
+      const inspectionPlants = [inspection.projectId, inspection.unitId].filter((id): id is string => Boolean(id));
+      if (inspectionPlants.some(id => allowedPlants.includes(id))) return;
+    }
+
+    throw new Error('Você não tem permissão para acessar esta anomalia');
   }
 
   /**
@@ -38,12 +68,18 @@ export class AnomalyService {
 
   /**
    * Busca uma anomalia específica (Diagnóstico Técnico > detalhe da anomalia).
+   *
+   * Autoriza por usina antes de consultar a anomalia (Regra 3 — isolamento
+   * Operador vs. Cliente): o `accessControlMiddleware` não consegue fazer
+   * isso nesta rota, pois ela traz `:inspectionId` e não `:id`/`:projectId`.
    */
-  async getById(inspectionId: string, anomalyId: string): Promise<Anomaly> {
+  async getById(inspectionId: string, anomalyId: string, user: AnomalyAccessUser | undefined): Promise<Anomaly> {
     const inspection = await getInspectionRepository().findById(inspectionId);
     if (!inspection) {
       throw new Error('Inspeção não encontrada');
     }
+
+    this.assertCanAccess(inspection, user);
 
     const anomaly = await inspection.anomalies.findById(anomalyId);
     if (!anomaly) {
