@@ -1,3 +1,20 @@
+# dependências
 /node_modules
+
+# build compilado (gerado por `npm run build`)
+/dist
+
+# segredos: nunca versionar (o modelo público é o .env.example)
 .env
+.env.*
+!.env.example
 serviceAccountKey.json
+*-firebase-adminsdk-*.json
+*.pem
+
+# testes e logs
+/coverage
+npm-debug.log*
+
+# sistema
+.DS_Store
