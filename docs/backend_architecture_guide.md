@@ -85,13 +85,14 @@ interface InspectionDocument {
 }
 ```
 
-### 4. Coleção: `anomalies` (Diagnostic Twin / Detecção por IA)
+### 4. Subcoleção: `inspections/{inspectionId}/anomalies` (Diagnostic Twin / Detecção por IA)
 Nascida das análises dos voos, baseada nas entidades do nosso Types (`src/types/anomalies.ts`). O Visualizador Twin constrói cards e BoundingBoxes cruzando isso.
+**Não é mais coleção raiz** — cada anomalia é subcoleção da inspeção que a gerou (`Inspection.anomalies` via `@SubCollection` do fireorm). `GET /projects/:id/anomalies` agrega as subcoleções de todas as inspeções do projeto; `PATCH /inspections/:inspectionId/anomalies/:anomalyId/status` valida uma anomalia específica.
 ```typescript
 interface AnomalyDocument {
   id: string;              // Ex: PT-01
-  projectId: string;       // Relacionamento com o Projeto
-  unitId: string;          // Usina/SubUnit exata
+  projectId: string;       // Denormalizado — permite listar por projeto sem iterar inspeções
+  inspectionId: string;    // Denormalizado — inspeção-pai (a hierarquia real do Firestore)
   type: string;            // Ex: "Módulo Trincado", "Ponto Quente"
   deltaT: number;          // Variação de temperatura °C
   severity: 'Crítico' | 'Médio' | 'Baixo';
@@ -151,9 +152,9 @@ Ao conectar os Hooks Front-end e o mock storage em Back-end, deve-se espelhar:
 - **`PATCH /api/projects/:id/step`** → O botão "Avançar" no Stepper disparará esse endpoint passando os formulários estritos para salvar os campos das Etapas 3, 4 e 5.
 
 ### **Digital Twin & AI Inference Pipeline (anomalies.ts)**
-- **`POST /api/ai/invoke/:projectId`** → Botão da **Etapa 6**. Chama a API que notificará o Backend Python.
-- **`GET /api/projects/:id/anomalies`** → Carrega toda a varredura listando a Coleção de Anomalias (Apresentada na grid com Thumbnails e BoundingBox).
-- **`PATCH /api/anomalies/:anomalyId/status`** → Toggle para o Operador trocar de "Em Análise" para "Resolvido".
+- **`POST /api/ai/invoke/:inspectionId`** → Botão da **Etapa 6**. Recebe IR+RGB, salva no Storage, chama o provedor de IA (Roboflow — Fase 0) e persiste as anomalias como subcoleção da inspeção.
+- **`GET /api/projects/:id/anomalies`** → Agrega as subcoleções `anomalies` de todas as inspeções do projeto (Apresentada na grid com Thumbnails e BoundingBox).
+- **`PATCH /api/inspections/:inspectionId/anomalies/:anomalyId/status`** → Toggle para o Operador trocar de "Em Análise" para "Resolvido".
 
 ### **Template Editor (reports.ts)**
 - **`POST /api/reports/generate/:projectId?templateId=xxx`** → Junta a base total de dados da `Inspection`, junta as `Anomalies` detectadas e injeta nos *TemplateVariables* renderizando o PDF final no Cloud Storage.
